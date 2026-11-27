@@ -1,0 +1,304 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=25mm]{geometry}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.4em}
+% Keep short listings intact and avoid isolated paragraph lines.
+\clubpenalty=10000
+\widowpenalty=10000
+\displaywidowpenalty=10000
+\AddToHook{env/lstlisting/before}{\par\nopagebreak\noindent\begin{minipage}{\linewidth}}
+\AddToHook{env/lstlisting/after}{\end{minipage}\par}
+\lstset{language=Caml,basicstyle=\ttfamily\small,columns=fullflexible,
+  keepspaces=true,showstringspaces=false,breaklines=true,
+  aboveskip=0.5em,belowskip=0.5em,
+  basicstyle=\small\ttfamily,
+keywordstyle=\bfseries,
+stringstyle={},
+commentstyle=\itshape,
+backgroundcolor={},
+frame=none,
+xleftmargin=1em,
+xrightmargin=0pt,
+aboveskip=0.6em,
+belowskip=0.6em}
+
+\title{TypedAST\\[0.1cm]\normalsize \textcolor{red}{Initial Draft}}
+\author{Benjamin Parsons-Willis}
+\date{}
+
+\begin{document}
+\maketitle
+\section{Motivation}
+ASLRef's type checker establishes guarantees that downstream consumers rely on,
+but accepts and returns the same datatype, \texttt{AST.t}. This datatype continues
+to admit forms and combinations that cannot occur in successfully typed output.
+
+Leaving these guarantees implicit in consumer interfaces has several costs:\\[-0.7cm]
+\begin{itemize}
+\setlength{\itemsep}{0.4em}
+\item \textbf{Development effort.}\par\nobreak
+\vspace{-0.15cm}
+Consumer authors must establish the restrictions on typed input from documentation
+or the typing implementation, then reflect them in their code. The OCaml argument
+types do not communicate which admitted forms can actually occur.
+\vspace{-0.2cm}
+\item \textbf{Maintenance.}\par\nobreak
+\vspace{-0.15cm}
+Consumers must remain consistent with typing's guarantees, even when changes
+leave their OCaml interfaces unchanged. The compiler cannot check restrictions
+that those interfaces leave implicit.
+\vspace{-0.2cm}
+\item \textbf{Readability.}\par\nobreak
+\vspace{-0.15cm}
+Branches for forms absent from typed input clutter the consumer's control
+flow. Readers must distinguish this handling from the relevant behaviour.\vspace{-0.2cm}
+\item \textbf{Execution overhead.}\par\nobreak
+\vspace{-0.15cm}
+Encoding these guarantees removes the need for repeated checks that recover
+information already established by typing. Avoiding this redundant work also
+removes a source of execution overhead, although we have not yet measured its
+effect on overall compiler performance.
+\end{itemize}
+
+Bit slices illustrate this mismatch. Typing rewrites them to the offset-and-length
+form, \texttt{Slice\_Length}, while the datatype still admits the other source forms.
+An illustrative consumer extracting the offset and length must account for these alternatives:
+\begin{lstlisting}
+let slice_offset_and_length = function
+  | Slice_Length (offset, length) -> offset, length
+  | Slice_Single _ | Slice_Range _ | Slice_Star _ ->
+      failwith "Unexpected slice form after typing"
+\end{lstlisting}
+Rejecting the eliminated forms is the best-case outcome. ASLRef's interpreter implements evaluation for all four slice forms.
+Three of those cases are unnecessary for successfully typed input, yet have
+continued to receive maintenance\footnote{See \texttt{annotate\_slices} in
+\texttt{asllib/Typing.ml} and \texttt{eval\_slices} in \texttt{asllib/Interpreter.ml}.
+For example, ASLRef PR \#2060 (October 2026) updated all four evaluation cases
+to use side-effect-free evaluation.}.
+
+We propose to express selected structural guarantees and distinctions directly
+in the representation of typed output, so consumers can state their requirements
+in interfaces checked by the OCaml compiler.
+\vspace{-0.6cm}
+\newpage
+
+\section{Scope}
+\vspace{-0.3cm}
+The proposal focuses on integer expressions and their typing information, with basic statements and subprograms providing the surrounding program structure.\looseness=-1\par
+
+We develop the model around the following constructs:
+\begin{itemize}
+\vspace{-0.2cm}
+\item \textbf{Integer Expressions}\par\nobreak
+\vspace{-0.15cm}
+Literals, addition, local references and \texttt{ARBITRARY}.
+The implementation also handles multiplication introduced by symbolic normalisation.
+\vspace{-0.2cm}
+\item \textbf{Integer Types and Annotations}\par\nobreak
+\vspace{-0.15cm}
+Unconstrained integer types and types with singleton or range constraints.
+\vspace{-0.2cm}
+\item \textbf{Statements}\par\nobreak
+\vspace{-0.15cm}
+Pass, sequence, local declarations and return.
+\vspace{-0.2cm}
+\item \textbf{Subprograms}\par\nobreak
+\vspace{-0.15cm}
+Function and procedure declarations without parameters or arguments, statement bodies and function return types.
+\end{itemize}
+The reference implementation provides a practical demonstration of normalisation into the proposed representation. The details of normalisation are outside the scope of this document.
+
+\textcolor{red}{Heterogeneous sequences, including function argument lists and tuples, are not yet covered in this document. Work on their representation is ongoing and will be incorporated before wider sharing.}
+\section{Expressions}
+\subsection{Kinds \& Domain Constraints}
+An ASL type describes a set of permitted values. \texttt{AST.ty} expresses types through categories such as integers, booleans and bitvectors, and may also specify constraints such as integer ranges or bitvector widths.\\[0.2cm]
+Two distinct pieces of information are carried together: the category of value and constraints on the values within that category. Consumers may \textbf{require the category without requiring the constraints}. We can see a clear example of this in the C++ backend's dispatch for overloaded addition\footnote{ASLRef C++ backend, \texttt{cpp-backend} branch of Arm GitLab's \texttt{atg/atg-formal/herdtools7} repository. Excerpt from \texttt{asllib/cgen/gen.ml}, \texttt{ADD} dispatch over the backend's \texttt{IR.Type} representation.}:
+\begin{lstlisting}
+match left_ty, right_ty with
+| Type.Integer _, Type.Integer _ -> "asl_add_int"
+| Type.Real, Type.Real -> "asl_add_real"
+| Type.Bits _, Type.Integer _ -> "bitvector_impl::asl_add_bits_int"
+| Type.Bits _, Type.Bits _ -> "bitvector_impl::asl_add_bits"
+| _ -> failwith "Unexpected types for ADD operator"
+\end{lstlisting}
+Selecting the addition implementation requires the operand categories, but does not require their integer constraints. The backend’s annotation-completion pass also supplies unconstrained integer annotations in known integer positions where annotations are missing, providing the required category information without reconstructing precise constraints.\looseness=-1\par
+
+These examples show that category information can be useful independently of precise constraints. We propose to distinguish this category—the expression’s \textbf{kind}—from its \textbf{domain constraints}.\looseness=-1\par
+This distinction also addresses a concern raised in discussions of annotations on generated expressions\footnote{ASLRef PR \#1870, \href{https://github.com/herd/herdtools7/pull/1870\#discussion_r3435553729}{review discussion} concerning unconstrained integer annotations in \texttt{ASTUtils.ml}.}: an unconstrained integer annotation can communicate the required category while supplying a less precise type than typing would infer. Recording the kind separately preserves the integer guarantee without supplying a substitute typing annotation.
+
+Kind identifies the category of value an expression produces. Consumers whose decisions depend on the permitted values within that category also require its domain constraints.
+\subsection{Representing Expression Kinds}
+Expressions of different kinds share the OCaml type \texttt{AST.expr}. Recording kind information in runtime data does not refine that type: a function accepting \texttt{AST.expr} cannot express an integer requirement in its argument type.
+
+We can see the consequence in ASLRef's deterministic implementation of \texttt{ARBITRARY}. For an integer range, it evaluates both bounds and selects the lower bound if the range is nonempty; otherwise, it tries the next constraint. In the following adapted excerpt\footnote{Adapted from \texttt{asllib/Native.ml}, \texttt{deterministic\_unknown\_of\_constraints}.\\The enclosing \texttt{Constraint\_Range} pattern is omitted, and \texttt{choose rest} abbreviates the recursive call on \texttt{other\_constraints}.}, \texttt{e1} and \texttt{e2} are the range bounds, and \texttt{choose rest} continues with the remaining constraints:
+\begin{lstlisting}
+let v1 = eval_expr_sef e1 and v2 = eval_expr_sef e2 in
+match (v1, v2) with
+| NV_Literal (L_Int i1), NV_Literal (L_Int i2) ->
+    if Z.leq i1 i2 then v1
+    else choose rest
+| _ -> (* Bad types *) assert false
+\end{lstlisting}
+Typing establishes that both bounds are integer expressions, but \texttt{eval\_expr\_sef} returns general native values. The consumer must unpack these values before comparing them, with a failure branch for noninteger bounds.
+
+This wrapping also appears within arithmetic evaluation. The integer case for \texttt{ADD} unpacks literal operands and constructs a literal result\footnote{Excerpt from \texttt{asllib/Operations.ml}, \texttt{binop\_values}. Other operator and operand cases are omitted.}:
+\begin{lstlisting}
+| `ADD, L_Int v1, L_Int v2 ->
+    L_Int (Z.add v1 v2)
+\end{lstlisting}
+We would like to express the integer requirement directly in the evaluator's interface, allowing it to accept an integer expression and return an integer value:
+\begin{lstlisting}
+eval_integer : integer expression -> Z.t
+\end{lstlisting}
+To express this and other requirements, we propose a generalised algebraic datatype (GADT), indexed by expression kind. Indexing allows one expression family to contain different kinds while giving consumers interfaces restricted to a particular kind. Thus \texttt{integer expression} denotes an expression producing an integer. Each constructor specifies both its result kind and the kinds required of its operands. The example below shows the integer fragment\footnote{Simplified to illustrate kind indexing; the annotation structure is developed in Section 4.}:
+\begin{lstlisting}
+type integer = Integer_kind
+
+type _ expression =
+  | IntegerLiteral : Z.t -> integer expression
+  | IntegerAdd :
+      integer expression * integer expression ->
+      integer expression
+\end{lstlisting}
+These kind relationships are enforced by the OCaml type checker when expressions are constructed.
+\begin{samepage}
+\texttt{IntegerLiteral} produces an integer expression; \texttt{IntegerAdd} requires two integer expressions and produces another. When an integer evaluator matches \texttt{IntegerAdd}, both operands have the \texttt{integer expression} type. Recursive calls to \texttt{eval\_integer} therefore return \texttt{Z.t} values directly, which can be passed to \texttt{Z.add} without unpacking general values:
+\begin{lstlisting}
+let rec eval_integer (expr : integer expression) : Z.t =
+  match expr with
+  | IntegerLiteral value -> value
+  | IntegerAdd (left, right) ->
+      Z.add (eval_integer left) (eval_integer right)
+\end{lstlisting}
+\end{samepage}
+With \texttt{e1} and \texttt{e2} represented as integer expressions, the same consumer body becomes:
+\begin{lstlisting}
+let i1 = eval_integer e1 and i2 = eval_integer e2 in
+if Z.leq i1 i2 then i1
+else choose rest
+\end{lstlisting}
+The resulting consumer is much simpler and more succinct. It evaluates and compares integer bounds directly, without unpacking general values or handling impossible noninteger results.
+\section{Type Annotations}
+\subsection{The Typing Contract}
+ASLRef attaches inferred types to expressions for use by downstream consumers.
+An expression’s type annotation records the conclusion reached by applying ASL’s typing rules to the expression. The motivation is to centralise the implementation of these rules in the type checker, allowing downstream consumers to use its judgements without reconstructing them independently.\\[0.2cm]
+In \texttt{AST.expr}, the annotation is stored in the optional field \texttt{ty\_opt}. This field permits the annotation to be absent without expressing where its presence is guaranteed. For example, the C++ backend expects an annotation when lowering an expression, but must check for its presence explicitly\footnote{ASLRef C++ backend, \texttt{cpp-backend} branch. Excerpt from \texttt{asllib/cgen/ASTLowering.ml}, \texttt{expr\_type}.}:
+\begin{lstlisting}
+let expr_type expr =
+  match expr.ty_opt with
+  | Some ty -> ty
+  | None -> failwith "Expected a typed expression while lowering"
+\end{lstlisting}
+Typing constructs unannotated expressions in inferred type annotations. An expression may therefore carry a type annotation whose bounds contain expressions without annotations of their own.
+
+Symbolic normalisation also affects expressions that have already been checked. It can replace a bound, retaining its root annotation while producing operands without annotations\footnote{See \texttt{annotate\_symbolic\_constrained\_integer} in \texttt{asllib/Typing.ml} and \texttt{normalize} in \texttt{asllib/StaticModel.ml}.}.
+
+For example, consider the bound \texttt{n+n} in the source-written type \texttt{integer \{n+n\}}, where \texttt{n} is an immutable binding initialised with \texttt{ARBITRARY: integer \{0..3\}}:
+\begin{lstlisting}[language={}]
+Before symbolic normalisation    After symbolic normalisation
+
+n+n : integer {0..6}              2*n : integer {0..6}
+|- n : integer {0..3}             |- 2 : no annotation
+`- n : integer {0..3}             `- n : no annotation
+\end{lstlisting}
+The root retains the annotation obtained by checking \texttt{n+n}; the newly constructed operands have no annotations. Being part of typed output therefore does not guarantee an annotation at every node. The representation needs to express where consumers can rely on one.
+\subsection{Source Types \& Typing Judgements}
+Types checked within the source program and types used to record typing results share the representation \texttt{AST.ty}.\\[0.2cm]
+Consider the source-written type \texttt{integer \{0..N\}}, where \texttt{N} is an integer parameter declared without explicit constraints. Typing checks the bound \texttt{N}; its type describes the singleton domain \texttt{integer \{N\}}\footnote{ASLRef represents this parameter type using \texttt{Parameterized N}. Conversion of parameterised integer types remains deferred in the reference implementation.}. The occurrence of \texttt{N} in the source-written bound is an expression being checked; the occurrence inside its type forms part of the typing result.\\[0.2cm]
+Requiring every reference to carry its full singleton annotation in this expanded form produces:
+\begin{lstlisting}[language={}]
+reference N
+`- typing annotation: integer {N}
+   `- reference N
+      `- typing annotation: integer {N}
+         `- reference N
+            `- ...
+\end{lstlisting}
+A finite representation must stop this recursive expansion. Setting \texttt{ty\_opt} to \texttt{None} permits a stopping point, but the datatype does not enforce where that boundary lies.\par
+We propose to express this boundary through separate representations for \textbf{source-written types} and \textbf{typing judgements}. Typing judgements describe their constraints using \textbf{terms}, without further typing annotations. Source-written types retain the typing information obtained by checking their bounds. This includes each bound's root annotation even when symbolic normalisation has removed annotations from its operands.
+\begin{lstlisting}[language={}]
+source-written type: integer {0..N}
+`- source bound: reference N
+   `- typing judgement: integer {N}
+      `- term: reference N
+\end{lstlisting}
+The bound \texttt{N} retains its typing judgement. The reference inside that judgement is a term, which carries no further typing annotation.
+\subsection{Representing Type Annotations}
+Terms retain the recursive structure of expressions without carrying typing judgements. Their operands are themselves terms, and typing judgements use those terms for their constraint bounds. A constrained integer judgement contains a list of inclusive ranges, interpreted as their union; the singleton type \texttt{integer \{N\}} uses the same term for both bounds\footnote{Unconstrained integer constructors are omitted from these excerpts.}.
+\begin{lstlisting}
+type _ kind = Integer : integer kind
+
+type 'k term =
+  | IntegerLiteral : Z.t -> integer term
+  | IntegerAdd : integer term * integer term -> integer term
+  | IntegerMul : integer term * integer term -> integer term
+  | Reference : 'k kind * string -> 'k term
+
+type 'k typing_judgement =
+  | IntegerConstrained :
+      (integer term * integer term) list -> integer typing_judgement
+\end{lstlisting}
+\textbf{Annotated expressions} retain typing judgements at addition and reference nodes. An addition's operands are themselves annotated expressions. Source bounds cannot uniformly use this structure: symbolic normalisation can preserve a bound's root annotation while removing annotations from its operands.
+
+We therefore represent a source bound either as an annotated expression, or as a term paired with the retained root judgement.
+\begin{lstlisting}
+type 'k annotated_expr =
+  | IntegerLiteral : Z.t -> integer annotated_expr
+  | IntegerAdd :
+      integer typing_judgement *
+      integer annotated_expr * integer annotated_expr ->
+      integer annotated_expr
+  | Reference :
+      'k typing_judgement * string -> 'k annotated_expr
+  | Arbitrary : 'k source_type -> 'k annotated_expr
+
+and 'k source_bound =
+  | Annotated of 'k annotated_expr
+  | RootAnnotated of 'k typing_judgement * 'k term
+
+and 'k source_type =
+  | IntegerConstrained :
+      (integer source_bound * integer source_bound) list ->
+      integer source_type
+\end{lstlisting}
+Symbolic normalisation can also leave a bound unchanged with its operand annotations intact. The \texttt{Annotated} case accommodates this form---for example, a bound such as \texttt{n MOD 2}, once the supported source expression subset is extended.
+
+Ordinary integer literals need no separate judgement field: their values determine their singleton types. Source bounds use \texttt{RootAnnotated} for unchanged leaves, preserving the supplied root judgement. This preserves a broader annotation when simplification reduces a bound to a literal.
+
+\textcolor{red}{\texttt{Arbitrary} carries its checked type operand as a \texttt{source\_type}.}
+\section{Subprograms \& Statements}
+To support execution of complete subprograms, the reference implementation needs representations of statements and declarations. We provisionally index statements by the return specified by their enclosing subprogram: a value of a given kind for a function, or no value for a procedure.\\[0.2cm]
+The type \texttt{procedure\_return} marks the no-value case. The relevant statement constructors are:
+\begin{lstlisting}
+type procedure_return = Procedure_return
+
+type 'k statement =
+  | Pass : 'k statement
+  | Sequence : 'k statement * 'k statement -> 'k statement
+  | Return : 'k annotated_expr -> 'k statement
+  | ProcedureReturn : procedure_return statement
+\end{lstlisting}
+\texttt{Return} requires its expression’s kind to match the statement index. \texttt{ProcedureReturn} fixes that index to \texttt{procedure\_return}, representing a return without a value.\\[0.2cm]
+\texttt{Pass} is valid under any return requirement. \texttt{Sequence} requires both statements to share its index, propagating the requirement through the body. An \texttt{integer statement} can therefore be \texttt{Pass}: the index constrains returns that occur without requiring the statement itself to return.\\[0.2cm]
+Local declarations retain an optional source type and an annotated initialiser. Where a source type is present, it shares the initialiser's kind. This value kind is independent of the statement's return kind: a procedure can contain integer declarations.\\[0.2cm]
+A function’s declared return type and body share the same index. A procedure fixes its body’s index to \texttt{procedure\_return}:
+\begin{lstlisting}
+type declaration =
+  | Function : {
+      name : string;
+      return_type : 'k source_type;
+      body : 'k statement;
+    } -> declaration
+  | Procedure : {
+      name : string;
+      body : procedure_return statement;
+    } -> declaration
+\end{lstlisting}
+Sharing the index enforces agreement between the function’s declared return kind and each return expression in its body. It does not establish that a function returns on every execution path or that returned values satisfy the declared domain constraints.
+
+The prototype demonstrates that this return requirement can be carried through the statement structure. Whether doing so simplifies downstream consumers enough to justify the additional indexing remains to be evaluated.
+\end{document}

@@ -1,0 +1,646 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{xcolor}
+\usepackage{amsmath,amssymb,booktabs}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit}
+\usepackage[hidelinks]{hyperref}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.4em}
+\raggedbottom
+\clubpenalty=10000
+\widowpenalty=10000
+\lstset{language=Caml,basicstyle=\ttfamily\small,columns=fullflexible,
+  keepspaces=true,showstringspaces=false,breaklines=true,
+  aboveskip=0.5em,belowskip=0.5em}
+\tikzset{box/.style={draw=black!35,rounded corners=2pt,
+  fill=black!2,inner sep=5pt,align=center,font=\small},
+  flow/.style={-{Stealth[length=2mm]},semithick}}
+\newcommand{\Named}{\mathsf{Named}}
+\newcommand{\SSA}{\mathsf{SSA}}
+\newcommand{\Tree}{\mathsf{Tree}}
+\newcommand{\Blocks}{\mathsf{Blocks}}
+\newcommand{\Expr}{\mathsf{E}}
+\newcommand{\Stmt}{\mathsf{S}}
+\newcommand{\Prog}{\mathsf{P}}
+
+\title{Representing the Program Across the Pipeline}
+\author{Benjamin Parsons-Willis}
+\date{5\textsuperscript{th} November 2026}
+\begin{document}
+\maketitle
+\section{Introduction}
+\subsection{Motivation}
+Compiler passes rely on guarantees established by earlier transformations.
+A compiler's program representations should encode these guarantees wherever
+practical, so that they are explicit to consumers and enforced by the type
+system.
+
+We argue that a coherent representation model is central to ASLRef's long-term
+maintainability. It gives contributors a consistent basis for understanding
+and extending the pipeline. An implementor can lay out a pass as pattern matches
+over the IR, then fill in each case. When the types reflect the forms that
+can actually occur, those cases provide an outline of the work and keep the
+implementor focused on the transformation.
+
+Additionally, encoding structural restrictions in the types makes invalid
+states unrepresentable in a given program form. It gives implementors a checked interface to work against, reducing the need to recover assumptions from upstream code, handle
+impossible cases or repeat validation. Changes to that interface also help
+identify consumers that need updating.
+\subsection{Scope}
+This investigation concerns the program forms of a pipeline built on
+ASLRef's existing typed \texttt{AST.t}. It asks how their types can expose
+such guarantees while keeping common structure and transformations
+manageable.
+We explore separate ASTs and shared, indexed representations, comparing
+their consequences for pass implementation and reuse. A worked example
+across three program forms validates the proposed approach against two
+distinct structural transformations.
+\section{Choosing a Representation}
+\subsection{A Single, Unindexed AST}
+A single AST datatype can be retained across compilation, with passes
+progressively rewriting its contents. Its constructors must accommodate every
+form used across those stages, even when an individual pass accepts or
+produces only a subset.
+
+ASLRef follows this approach during typing: its type checker consumes and
+produces \texttt{AST.t}. Typing establishes
+additional structural guarantees and normalises parts of the tree, but the
+shared output type does not express these restrictions.
+
+Take bitvector slices, for example. \texttt{AST.slice} admits four
+constructors: \texttt{Slice\_Single}, \texttt{Slice\_Range},
+\texttt{Slice\_Length} and \texttt{Slice\_Star}. Successful typing normalises
+them to \texttt{Slice\_Length}, yet the output datatype still admits the other
+three.
+
+A consumer must therefore account for constructors that cannot occur in its
+expected input. ASLRef's own slice analysis handles them with an
+assertion:\footnote{ASLRef, \texttt{Typing.ml}, \texttt{interval\_of\_slice};
+normalisation is in \texttt{annotate\_slices}.}
+\begin{lstlisting}
+match slice with
+| Slice_Length (offset, length) -> ...
+| _ -> assert false
+\end{lstlisting}
+Implementors of passes over typed \texttt{AST.t} must identify the guarantees
+established by typing, either by inspecting its implementation or by
+consulting documentation that its maintainers must keep up to date. This
+investigation has been a significant source of friction in our work.
+
+These guarantees can change without any change to \texttt{AST.t}, leaving
+maintainers to determine which downstream passes need updating. Testing may
+catch mismatches, but only where it exercises the affected behaviour.
+Reasserting these guarantees also clutters consumers' control flow with
+runtime checks for facts already established upstream.
+
+\subsection{Distinct Program Forms}
+Giving each program form its own complete AST allows the output type to
+express the restrictions established by a transformation. The target can
+freely redefine constructors, payloads and structure around the
+transformation's result. This works naturally when each form genuinely
+requires its predecessor.
+
+Consider a pass $M$ that adds metadata to one class of node and does not depend
+on another transformation $A$. Implementing $M$ against $A$'s output type,
+$\mathsf{IR}_A$, nevertheless introduces an unnecessary dependency on $A$:
+\begin{center}
+\begin{tikzpicture}
+\node[box] (a) {$\mathsf{IR}_0$};
+\node[box,right=17mm of a] (b) {$\mathsf{IR}_A$};
+\node[box,right=17mm of b] (c) {$\mathsf{IR}_{M}$};
+\draw[flow] (a) -- node[above] {$A$} (b);
+\draw[flow] (b) -- node[above] {$M$} (c);
+\end{tikzpicture}
+\end{center}
+$M_A$ ($M$ implemented against $\mathsf{IR}_A$) requires $\mathsf{IR}_A$ as input, although the operation itself does not
+depend on the invariants established by $A$.
+Additionally, Distinct ASTs may repeat largely unchanged structure, and fragment this structure across multiple IRs.
+
+\subsection{Indexing by Phase}
+Reusing a pass across different program forms requires some shared interface.
+With fully separate ASTs, each implementation is tied to complete source and
+target types, including choices unrelated to its work. A shared, indexed AST
+can provide this interface while preserving distinctions between forms. The
+question is what its indices should represent.
+
+A phase-indexed GADT shares one AST definition while restricting constructors
+to particular program forms. Consider three phases: $p_0$ precedes SSA, $p_1$
+uses SSA, and $p_2$ preserves SSA while replacing global constant references
+with literals. We represent them with distinct phase markers:
+\begin{lstlisting}
+type p0 = [ `P0 ]
+type p1 = [ `P1 ]
+type p2 = [ `P2 ]
+\end{lstlisting}
+
+An analysis implemented for SSA need not depend on constant elimination.
+Giving it an input type of \texttt{p1 program} nevertheless chooses a single
+stage. To accept both eligible phases, its signature can enumerate them:
+\begin{lstlisting}
+val analyse_ssa :
+  [< `P1 | `P2 ] program -> analysis_result
+\end{lstlisting}
+The bound permits either phase. The analysis's requirement is expressed through
+the list of stages known to satisfy it. An alias can centralise this list, but
+admitting another SSA-preserving phase requires updating it, even though the analysis's
+requirements have not changed. Phase polymorphism allows the pass to run at
+several stages; its interface still depends on the pipeline's inventory of
+program forms.
+
+Constructor availability presents a second cost. Global constant references
+are legal in $p_0$ and $p_1$, but absent from $p_2$. With constructors fixed to
+individual phase markers, the same payload is repeated:
+\begin{lstlisting}
+| GlobalReference_P0 : name -> p0 expression
+| GlobalReference_P1 : name -> p1 expression
+\end{lstlisting}
+This introduces two constructor names for the same operation. Alternatively,
+one constructor can use a phase-set bound:
+\begin{lstlisting}
+| GlobalReference :
+    name -> ([< `P0 | `P1 ] as 'phase) expression
+\end{lstlisting}
+The bound adds no runtime wrapper and avoids the duplicate constructors. It
+still expresses global-reference support by listing phases. The two examples
+require different, overlapping sets: $\{p_1,p_2\}$ for SSA and $\{p_0,p_1\}$
+for global references. As more properties vary independently, these sets must
+be maintained in the definitions used by constructors and pass interfaces.
+
+Phase indexing is workable, but expressing local restrictions through
+these overlapping phase sets adds noise and maintenance to the implementation.
+
+\subsection{Indexing by Representation}
+An alternative is to index the representation properties directly, allowing
+constructors and passes to state the conditions they require. Each datatype
+carries only the representation choices relevant to its structure.
+
+\subsubsection{Representation Markers}
+A marker type can identify each representation choice, with GADT constructors
+restricting their payloads accordingly. In named form, operands are nested
+expressions; in SSA form, they are value identities:
+\begin{lstlisting}
+type named = Named
+type ssa = SSA
+
+type 'value_form expression =
+  | IntegerLiteral : int -> 'value_form expression
+  | NamedAdd : named expression * named expression -> named expression
+  | SSAAdd : value_id * value_id -> ssa expression
+\end{lstlisting}
+The marker selects the operand representation independently of the pipeline
+stage. Constructors whose payloads do not vary, such as
+\texttt{IntegerLiteral}, can remain shared.
+
+The cost is repetition. In this encoding, changing even one field's type can
+require a separate constructor, restating the surrounding structure. Here,
+\texttt{NamedAdd} and \texttt{SSAAdd} repeat the same operation solely to change
+its operands. Repeating this pattern across the expression language can become
+substantial.
+
+\subsubsection{Direct Payload Parameters}
+A natural alternative is to supply the operand type itself and share
+\texttt{Add}:
+\begin{lstlisting}
+type 'operand expression = Add of 'operand * 'operand
+\end{lstlisting}
+Both operands now have the caller-supplied type, without duplicating the
+constructor.
+
+Now consider an expression form intended to guarantee locally that addition
+consumes and produces integers. We use \emph{kind} for a coarse value class,
+such as integer or boolean, distinct from the full ASL type describing its
+domain. Adding a result-kind index gives:
+\begin{lstlisting}
+type integer = Integer_kind
+
+type ('kind, 'operand) expression =
+  | Add : 'operand * 'operand -> (integer, 'operand) expression
+
+let bad = Add (true, false)  (* accepted *)
+\end{lstlisting}
+The result has the integer kind, but the operands still have an unconstrained
+type. To require integer operands while retaining the choice of representation,
+we would like to write:
+\begin{lstlisting}
+integer 'operand  (* intended application; invalid OCaml *)
+\end{lstlisting}
+An ordinary OCaml type parameter denotes a complete type and cannot itself be
+applied to a kind. Supplying \texttt{integer identity} works for a particular
+addition, but a conditional needs both Boolean operands and operands of its
+result kind. Choosing one family of named expressions or SSA identities and
+applying it at these different kinds requires abstraction over a type
+constructor.
+
+Yallop and White describe an encoding of higher-kinded polymorphism using an
+abstract application type and conversion functions.\footnote{Yallop and White,
+\href{https://www.cl.cam.ac.uk/~jdy22/papers/lightweight-higher-kinded-polymorphism.pdf}{\emph{Lightweight higher-kinded polymorphism}}.}
+We considered this approach, but judged its machinery too esoteric for this
+investigation: it makes the representation harder to understand, undermining
+one of the reasons for sharing it.
+
+The marker approach accommodates the kind restriction directly. With a
+separate kind index, and an indexed SSA identity type \texttt{'kind identity},
+the constructor signatures become:
+\begin{lstlisting}
+| NamedAdd :
+    (integer, named) expression * (integer, named) expression ->
+    (integer, named) expression
+| SSAAdd :
+    integer identity * integer identity -> (integer, ssa) expression
+\end{lstlisting}
+The kind is applied to the declared types \texttt{expression} and
+\texttt{identity}. The local guarantees remain visible in the constructor
+signatures, without an additional operand wrapper. For this investigation,
+that clarity justifies the repeated constructors.
+
+\subsubsection{Grouping Representation Indices}
+As more representation choices vary independently, explicit marker parameters
+can make definitions and signatures cumbersome. Each additional axis may need
+to be carried through several enclosing types. A growing expression type might
+look like:
+\begin{lstlisting}
+('kind, 'value_form, 'globals, 'annotations) expression
+\end{lstlisting}
+These indices have different roles. The kind describes the result of an
+individual expression; different nodes in the same IR can have different
+kinds. The other indices describe representation choices that compilation
+passes may change. A long positional list makes this distinction less visible.
+
+Catala uses object types to collect named representation features into a
+single index.\footnote{Gesbert and Merigoux,
+\href{https://icfp23.sigplan.org/details/ocaml-2023-papers/4/Modern-DSL-compiler-architecture-in-OCaml-our-experience-with-Catala}{\emph{Modern DSL architecture in OCaml: our experience with Catala}},
+OCaml 2023, slide 10.}
+Adapting that pattern, we can retain \texttt{'kind} as a local index and collect
+representation choices in \texttt{'rep}. Here \texttt{'kind global\_id} denotes
+a kind-indexed global identifier:
+\begin{lstlisting}
+type yes = Yes and no = No
+
+type ('kind, 'rep) expression =
+  | IntegerLiteral : int -> (integer, 'rep) expression
+  | NamedAdd :
+      (integer, 'rep) expression * (integer, 'rep) expression ->
+      (integer, (< value_form : named; .. > as 'rep)) expression
+  | SSAAdd : integer identity * integer identity ->
+      (integer, (< value_form : ssa; .. > as 'rep)) expression
+  | GlobalReference : 'kind global_id ->
+      ('kind, (< globals : yes; .. > as 'rep)) expression
+\end{lstlisting}
+Current work has not yet justified adopting this machinery: explicit markers
+use simpler syntax, the parameter lists remain short. If that balance changes, object types would be a good way to collect representation choices while keeping local indices visibly
+separate.
+
+The proposed design therefore uses a shared AST indexed by representation
+markers, with separate local indices where needed. We now consider how this
+approach applies across several program forms and their transformations.
+
+\section{Application to the Pipeline}
+\subsection{TypedAST: the Starting Form}
+We will define \texttt{TypedAST} as the initial representation in our
+pipeline, encoding structural guarantees established by ASLRef typing.
+A single normalisation pass over typed \texttt{AST.t} constructs this form
+for the features currently supported by our pipeline. This boundary allows
+the representation across subsequent stages to be developed and evaluated
+without changing \texttt{AST.t}'s current consumers.
+\begin{center}
+\begin{tikzpicture}
+\node[box,text width=19mm,minimum height=10mm] (source) {Typed\\\texttt{AST.t}};
+\node[box,text width=24mm,minimum height=10mm,right=12mm of source]
+  (normalise) {Normalisation};
+\node[box,text width=19mm,minimum height=10mm,right=8mm of normalise]
+  (typed) {\texttt{TypedAST}};
+\node[box,text width=25mm,minimum height=10mm,right=8mm of typed]
+  (later) {Subsequent\\program forms};
+\node[draw=black!25,rounded corners=2pt,inner sep=4mm,fit=(source),
+  label={[font=\small]above:Existing ASLRef}] {};
+\node[draw=black!25,rounded corners=2pt,inner sep=4mm,
+  fit=(normalise)(typed)(later),
+  label={[font=\small]above:Proposed pipeline}] {};
+\draw[flow] (source) -- (normalise);
+\draw[flow] (normalise) -- (typed);
+\draw[flow] (typed) -- (later);
+\end{tikzpicture}
+\end{center}
+
+As support expands, this representation will incorporate more of the
+language. The long-term intention is to bring \texttt{AST.t} and
+\texttt{TypedAST} into a shared model, once the design has been evaluated
+across the full pipeline and covers all features represented by
+\texttt{AST.t}. Until then, the normalisation boundary lets pipeline
+development proceed independently. Integration will require careful
+planning around typing's existing consumers and inflight work.
+
+\subsubsection{Expressions}
+Within \texttt{AST.t}, expressions have the same OCaml type,
+\texttt{AST.expr}. Its payload includes:
+\begin{lstlisting}
+| E_Literal of literal
+| E_Binop of binop * expr * expr
+\end{lstlisting}
+The operand fields accept any \texttt{expr}; their types impose no
+relationship between the operator, its operands and its result. ASLRef typing establishes this relationship. It first infers both operand types, then checks their combination against the operator. For the integer case of \texttt{ADD}, it establishes:\footnote{ASLRef, \texttt{Typing.ml},
+the \texttt{E\_Binop} case in \texttt{annotate\_expr} and
+\texttt{apply\_binop\_types}.}
+\[
+\mathsf{ADD}:\mathsf{Integer}\times\mathsf{Integer}
+\longrightarrow\mathsf{Integer}.
+\]
+The typed \texttt{AST.t} still uses \texttt{E\_Binop}; its OCaml type does not record
+this restriction.
+
+In \texttt{TypedAST}, we specialise integer literals and integer addition to
+\texttt{IntegerLiteral} and \texttt{IntegerIntegerAdd}. A kind parameter
+records the coarse value class established by typing:
+\begin{lstlisting}
+type integer = Integer_kind
+
+type 'kind expression =
+  | IntegerLiteral : Z.t -> integer expression
+  | IntegerIntegerAdd : {
+      left : integer expression;
+      right : integer expression;
+    } -> integer expression
+\end{lstlisting}
+Both operands and the result now have the integer kind in the OCaml type.
+We include \texttt{'kind} both to demonstrate how guarantees established by
+typing can be encoded directly in GADTs, and to show that individual
+representations can express local GADT guarantees within the shared AST
+without elaborate encodings.
+% Representing richer ASL typing information is deferred to a separate whitepaper.
+
+ASLRef's \texttt{E\_Var} carries a name. When typing establishes that the
+referenced value is integer, its \texttt{TypedAST} counterpart is:
+\begin{lstlisting}
+type name = string
+
+(* Additional expression constructor. *)
+| IntegerReference : name -> integer expression
+\end{lstlisting}
+
+\subsubsection{Statements}
+ASLRef represents sequencing, local declarations, assignment and return with:
+\begin{lstlisting}
+| S_Pass
+| S_Seq of stmt * stmt
+| S_Decl of local_decl_keyword * local_decl_item *
+    ty option * expr option
+| S_Assign of lexpr * expr
+| S_Return of expr option
+\end{lstlisting}
+For the integer cases, we specialise the expression payloads:
+\begin{lstlisting}
+type statement =
+  | Pass
+  | Sequence of statement * statement
+  | MutableIntegerDeclaration of {
+      name : name;
+      initialiser : integer expression;
+    }
+  | IntegerAssignment of {
+      target : name;
+      value : integer expression;
+    }
+  | IntegerReturn of integer expression
+\end{lstlisting}
+
+\subsubsection{Function Declarations}
+\begin{lstlisting}
+type declaration =
+  | Function of { body : statement }
+
+type program = declaration list
+\end{lstlisting}
+This is enough enclosing structure to follow the changes through to the
+program type.\\
+Appendix~\ref{app:shared-example} collects the completed definitions.
+
+\subsection{Block-Terminator Form}
+\texttt{AST.t} represents a function body as a statement tree, with
+\texttt{S\_Seq} composing statements and \texttt{S\_Return} appearing within
+that tree. A block instead separates an ordered list of operations from its
+exit. In this fragment, the exit is a return:
+\[
+\begin{array}{c@{\qquad\longmapsto\qquad}l}
+\begin{gathered}
+ x := e;\\
+ \mathsf{return}\ r
+\end{gathered}
+&
+\begin{aligned}
+ \mathit{operations} &= [x := e]\\
+ \mathit{terminator} &= \mathsf{return}\ r
+\end{aligned}
+\end{array}
+\]
+The operation list replaces sequencing; return moves into the terminator.
+
+\subsubsection{Restricting the Statement Language}
+A control-form index separates statements admitted in both forms from
+constructors confined to the statement tree:
+\begin{lstlisting}
+type statement_tree = Statement_tree
+type block_terminators = Block_terminators
+
+type 'control_form statement =
+  | Pass : statement_tree statement
+  | Sequence :
+      statement_tree statement * statement_tree statement ->
+      statement_tree statement
+  | MutableIntegerDeclaration : {
+      name : name;
+      initialiser : integer expression;
+    } -> 'control_form statement
+  | IntegerAssignment : {
+      target : name;
+      value : integer expression;
+    } -> 'control_form statement
+  | IntegerReturn : integer expression -> statement_tree statement
+
+type terminator = ReturnInteger of integer expression
+
+type block = {
+  operations : block_terminators statement list;
+  terminator : terminator;
+}
+\end{lstlisting}
+The control index excludes \texttt{Pass}, \texttt{Sequence} and
+\texttt{IntegerReturn} from block operation lists. Expressions remain unchanged.
+
+\subsubsection{Selecting the Function Body}
+The control index reaches the function declaration because it selects the
+body's type:
+\begin{lstlisting}
+type 'control_form declaration =
+  | Function : {
+      body : statement_tree statement;
+    } -> statement_tree declaration
+  | BlockFunction : {
+      body : block;
+    } -> block_terminators declaration
+
+type 'control_form program = 'control_form declaration list
+\end{lstlisting}
+
+\subsection{SSA Form}
+SSA gives each computed value its own identity. Addition takes identities
+as operands, with literals defined separately:
+\[
+\begin{array}{l@{\qquad\longmapsto\qquad}l}
+\begin{aligned}
+ \mathsf{var}\ x &= 1;\\
+ x &:= x + (2 + 3);\\
+ &\mathsf{return}\ x
+\end{aligned}
+&
+\begin{aligned}
+ v_0 &= 1;\\
+ v_1 &= 2;\\
+ v_2 &= 3;\\
+ v_3 &= v_1 + v_2;\\
+ v_4 &= v_0 + v_3;\\
+ &\mathsf{return}\ v_4
+\end{aligned}
+\end{array}
+\]
+
+\subsubsection{Expressions and Computations}
+A value-form index distinguishes nested expressions from SSA operands.
+The literal constructor is shared:
+\begin{lstlisting}
+type named = Named
+type ssa = SSA
+type value_id = int
+
+type ('kind, 'value_form) expression =
+  | IntegerLiteral : Z.t -> (integer, 'value_form) expression
+  | IntegerReference : name -> (integer, named) expression
+  | IntegerIntegerAdd : {
+      left : (integer, named) expression;
+      right : (integer, named) expression;
+    } -> (integer, named) expression
+  | SSAReference : value_id -> ('kind, ssa) expression
+  | SSAIntegerIntegerAdd : {
+      left : value_id;
+      right : value_id;
+    } -> (integer, ssa) expression
+\end{lstlisting}
+A computation collects the definitions produced while translating a named
+expression:
+\begin{lstlisting}
+type 'kind definition = {
+  identity : value_id;
+  value : ('kind, ssa) expression;
+}
+
+type 'kind computation = {
+  intermediates : integer definition list;
+  result : 'kind definition;
+}
+\end{lstlisting}
+\subsubsection{Statements and Terminators}
+Value form restricts assignment and definition; control form restricts return:
+\begin{lstlisting}
+(* Constructors of ('value_form, 'control_form) statement. *)
+| IntegerAssignment : {
+    target : name;
+    value : (integer, named) expression;
+  } -> (named, 'control_form) statement
+| IntegerDefinition :
+    integer computation -> (ssa, 'control_form) statement
+
+| IntegerReturn :
+    (integer, named) expression -> (named, statement_tree) statement
+| SSAIntegerReturn :
+    integer computation -> (ssa, statement_tree) statement
+\end{lstlisting}
+\texttt{MutableIntegerDeclaration} has the same \texttt{named} restriction
+as assignment. Sequencing is shared across value forms:
+\begin{lstlisting}
+| Pass : ('value_form, statement_tree) statement
+| Sequence :
+    ('value_form, statement_tree) statement *
+    ('value_form, statement_tree) statement ->
+    ('value_form, statement_tree) statement
+\end{lstlisting}
+The block structure is also shared. Its terminator selects the return payload
+appropriate to the value form:
+\begin{lstlisting}
+type 'value_form terminator =
+  | ReturnInteger :
+      (integer, named) expression -> named terminator
+  | SSAReturnInteger : integer computation -> ssa terminator
+
+type 'value_form block = {
+  operations : ('value_form, block_terminators) statement list;
+  terminator : 'value_form terminator;
+}
+\end{lstlisting}
+The restrictions compose: SSA excludes mutable assignment, while block form
+excludes return statements. Neither requires the other.
+
+\subsubsection{Function Declarations and Program Forms}
+Both indices propagate through the function body:
+\begin{lstlisting}
+type ('value_form, 'control_form) declaration =
+  | Function : {
+      body : ('value_form, statement_tree) statement;
+    } -> ('value_form, statement_tree) declaration
+  | BlockFunction : {
+      body : 'value_form block;
+    } -> ('value_form, block_terminators) declaration
+
+type ('value_form, 'control_form) program =
+  ('value_form, 'control_form) declaration list
+\end{lstlisting}
+The three program forms are configurations of the same type:
+\begin{lstlisting}
+type typed_ast = (named, statement_tree) program
+type named_blocks = (named, block_terminators) program
+type ssa_blocks = (ssa, block_terminators) program
+\end{lstlisting}
+The definitions also admit \texttt{(ssa, statement\_tree) program}, allowing SSA conversion
+before control lowering.
+
+\subsection{Transformations and Their Dependencies}
+The two passes change different indices:
+\begin{lstlisting}
+val lower_control :
+  ('value_form, statement_tree) program ->
+  ('value_form, block_terminators) program
+
+val lower_ssa :
+  (named, 'control_form) program -> (ssa, 'control_form) program
+\end{lstlisting}
+Either pass can run first:
+\begin{center}
+\begin{tikzpicture}
+\node[box] (nt) {\texttt{TypedAST}\\$(\Named,\Tree)$};
+\node[box,right=35mm of nt] (nb) {Named blocks\\$(\Named,\Blocks)$};
+\node[box,below=17mm of nt] (st) {SSA statement tree\\$(\SSA,\Tree)$};
+\node[box,below=17mm of nb] (sb) {SSA blocks\\$(\SSA,\Blocks)$};
+\draw[flow] (nt) -- node[above] {\small control} (nb);
+\draw[flow] (nt) -- node[left] {\small SSA} (st);
+\draw[flow] (nb) -- node[right] {\small SSA} (sb);
+\draw[flow] (st) -- node[below] {\small control} (sb);
+\end{tikzpicture}
+\end{center}
+
+Appendix~\ref{app:transformations} gives complete implementations of both
+passes. Both orders work for this illustrative example. SSA construction and
+block formation interact at control-flow joins; how best to represent that
+interaction for conditionals remains for future consideration.
+
+\appendix
+\section{Completed Shared AST for the Example}
+\label{app:shared-example}
+The definitions below collect the amendments from the worked example.
+\lstinputlisting[basicstyle=\ttfamily\footnotesize]{examples/shared_ast.ml}
+
+\section{Transformation Implementations}
+\label{app:transformations}
+Both passes use the shared definitions in Appendix~\ref{app:shared-example},
+provided here as the module \texttt{Shared\_ast}.
+\lstinputlisting[basicstyle=\ttfamily\footnotesize]{examples/passes.ml}
+\end{document}
