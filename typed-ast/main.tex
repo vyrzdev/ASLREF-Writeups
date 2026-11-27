@@ -80,8 +80,8 @@ continued to receive maintenance\footnote{See \texttt{annotate\_slices} in
 For example, ASLRef PR \#2060 (October 2026) updated all four evaluation cases
 to use side-effect-free evaluation.}.
 
-We propose to express selected structural guarantees and distinctions directly
-in the representation of typed output, so consumers can state their requirements
+We propose to express selected structural guarantees and distinctions
+in a strongly typed representation, so consumers can state their requirements
 in interfaces checked by the OCaml compiler.
 \vspace{-0.6cm}
 \newpage
@@ -195,7 +195,7 @@ let expr_type expr =
 \end{lstlisting}
 Typing constructs unannotated expressions in inferred type annotations. An expression may therefore carry a type annotation whose bounds contain expressions without annotations of their own.
 
-Symbolic normalisation also affects expressions that have already been checked. It can replace a bound, retaining its root annotation while producing operands without annotations\footnote{See \texttt{annotate\_symbolic\_constrained\_integer} in \texttt{asllib/Typing.ml} and \texttt{normalize} in \texttt{asllib/StaticModel.ml}.}.
+Symbolic normalisation also affects expressions that have already been typed. It can replace a bound, retaining its root annotation while producing operands without annotations\footnote{See \texttt{annotate\_symbolic\_constrained\_integer} in \texttt{asllib/Typing.ml} and \texttt{normalize} in \texttt{asllib/StaticModel.ml}.}.
 
 For example, consider the bound \texttt{n+n} in the source-written type \texttt{integer \{n+n\}}, where \texttt{n} is an immutable binding initialised with \texttt{ARBITRARY: integer \{0..3\}}:
 \begin{lstlisting}[language={}]
@@ -271,7 +271,7 @@ Ordinary integer literals need no separate judgement field: their values determi
 
 \textcolor{red}{\texttt{Arbitrary} carries its checked type operand as a \texttt{source\_type}.}
 \section{Subprograms \& Statements}
-To support execution of complete subprograms, the reference implementation needs representations of statements and declarations. We provisionally index statements by the return specified by their enclosing subprogram: a value of a given kind for a function, or no value for a procedure.\\[0.2cm]
+To support modelling of complete subprograms, the reference implementation needs representations of statements and declarations. We provisionally index statements by the return specified by their enclosing subprogram: a value of a given kind for a function, or no value for a procedure.\\[0.2cm]
 The type \texttt{procedure\_return} marks the no-value case. The relevant statement constructors are:
 \begin{lstlisting}
 type procedure_return = Procedure_return
